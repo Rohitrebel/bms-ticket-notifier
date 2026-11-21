@@ -9,3 +9,7 @@ wheels/
 # Virtual environments
 .venv
 .env
+# Local watcher
+watcher.env
+watcher.log
+bms_state.local.json

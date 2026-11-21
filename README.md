@@ -65,6 +65,19 @@ Avengers: Doomsday at Prasads Multiplex, Hyderabad, PCX screen, 17–20 Dec 2026
 
 `BMS_SCREEN` (e.g. `pcx`) matches the show's screen/format label. Other formats of the same movie (Infinity, 4DX, other languages) are discovered automatically from the API, so a PCX listing is caught even if BookMyShow creates it as a separate event.
 
+## Always-on watcher (Windows)
+
+Checks every ~45 seconds instead of GitHub's 5+ minutes.
+
+1. Install [uv](https://docs.astral.sh/uv/) (or Python 3.14 with `pip install requests`).
+2. Copy `watcher.env.example` to `watcher.env` and set `NTFY_TOPIC`.
+3. Run `powershell -ExecutionPolicy Bypass -File .\run-watcher.ps1`.
+4. Optional, start at login: `.\run-watcher.ps1 -InstallStartupTask`.
+
+It sends a push when it starts, a quiet "alive" push every 6 hours, and a warning push after 8 failed checks in a row. State is kept in `bms_state.local.json`, separate from the GitHub Actions state. If you see certificate errors on a work network, run `pip install truststore`.
+
+To stop GitHub Actions from also alerting, disable the **BMS Ticket Checker** workflow, or you will get duplicate pushes.
+
 ## Notifications
 
 You get an email once for each matching show that becomes bookable (new listing, or sold out → seats available). Each email links to the theatre page for that date.

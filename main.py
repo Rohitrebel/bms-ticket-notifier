@@ -14,6 +14,8 @@ import os
 import re
 import sys
 import json
+import time
+import random
 from html import escape
 from datetime import datetime
 from dataclasses import dataclass, field
@@ -49,7 +51,16 @@ RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "onboarding@resend.dev")
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "")
 NTFY_SERVER = os.getenv("NTFY_SERVER") or "https://ntfy.sh"
 
-STATE_FILE = "bms_state.json"
+STATE_FILE = os.getenv("BMS_STATE_FILE") or "bms_state.json"
+
+# Corporate proxies / antivirus often re-sign HTTPS traffic with a root cert
+# that Python doesn't trust. If the optional `truststore` package is
+# installed, use the Windows/macOS system certificate store instead.
+try:
+    import truststore
+    truststore.inject_into_ssl()
+except ImportError:
+    pass
 
 # ──────────────────────────────────────────────────────────────────────
 # CONSTANTS
@@ -572,12 +583,16 @@ def send_email(subject, changes, shows, movie_info):
 
 
 # ──────────────────────────────────────────────────────────────────────
-# MAIN
+# ONE CHECK
 # ──────────────────────────────────────────────────────────────────────
-def main():
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{now_str}] BMS Ticket Watcher")
+OK, FETCH_FAILED, NOTIFY_FAILED = "ok", "fetch_failed", "notify_failed"
 
+
+def _split_urls(value):
+    return [u.strip() for u in value.split(",") if u.strip()]
+
+
+def parse_seeds():
     seeds = []
     for url in _split_urls(CONFIG["url"]):
         parsed = parse_bms_url(url)
@@ -585,23 +600,35 @@ def main():
             print(f"  ❌ Invalid BMS_URL entry: {url}")
             sys.exit(1)
         seeds.append(parsed)
+    if not seeds:
+        print("  ❌ BMS_URL is empty.")
+        sys.exit(1)
+    return seeds
 
-    region_slug = seeds[0]["region_slug"]
-    region_code, region_slug_r, lat, lon, geohash = resolve_region(
-        region_slug)
 
+def check_once(state, seeds, verbose=True):
+    """Fetch, filter, detect and notify once. Mutates `state`.
+
+    Returns (status, matching_shows).
+    """
+    def log(msg):
+        if verbose:
+            print(msg)
+
+    region_code, region_slug, lat, lon, geohash = resolve_region(
+        seeds[0]["region_slug"])
     date_list = _split(CONFIG["dates"]) or [seeds[0]["date_code"] or ""]
 
-    print(f"  Region: {region_code}  Dates: {date_list}  "
-          f"Theatre: {CONFIG['theatre'] or '*'}  "
-          f"Screen: {CONFIG['screen'] or '*'}")
+    log(f"  Region: {region_code}  Dates: {date_list}  "
+        f"Theatre: {CONFIG['theatre'] or '*'}  "
+        f"Screen: {CONFIG['screen'] or '*'}")
 
     # Events to scan: seeds + sibling formats discovered from the API.
     pending = {p["event_code"]: "" for p in seeds}
     scanned = set()
     all_shows = []
     movie_info = {"name": "Unknown", "language": ""}
-    fetched_any = False
+    fetched = failed = 0
 
     while pending:
         event_code, fmt_title = pending.popitem()
@@ -611,10 +638,11 @@ def main():
 
         for dc in date_list:
             data = fetch_bms(event_code, dc, region_code,
-                             region_slug_r, lat, lon, geohash)
+                             region_slug, lat, lon, geohash)
             if not data:
+                failed += 1
                 continue
-            fetched_any = True
+            fetched += 1
 
             if movie_info["name"] == "Unknown":
                 movie_info = parse_movie_info(data)
@@ -627,13 +655,19 @@ def main():
 
             all_shows.extend(parse_shows(data, event_code, fmt_title))
 
-    print(f"  Events scanned: {sorted(scanned)}")
+    log(f"  Events scanned: {sorted(scanned)}")
 
-    if not fetched_any:
+    if not fetched:
         print("  ❌ Could not fetch any data from BookMyShow.")
-        sys.exit(1)
+        return FETCH_FAILED, []
+    if failed:
+        # A partial fetch is risky: a missing request could look like a
+        # disappeared show, and its reappearance would alert twice.
+        # update_and_detect only alerts on not-bookable -> bookable, and
+        # missing shows are left untouched in state, so this is safe.
+        print(f"  ⚠️  {failed} request(s) failed; continuing with partial data.")
 
-    print(f"  🎬 {movie_info['name']}  {movie_info['language']}")
+    log(f"  🎬 {movie_info['name']}  {movie_info['language']}")
 
     filtered = filter_shows(
         all_shows,
@@ -646,43 +680,158 @@ def main():
     unique = {s.key: s for s in filtered}
     filtered = sorted(unique.values(),
                       key=lambda s: (s.date_code, s.time_code))
-    print(f"  📊 {len(filtered)} matching show(s)")
+    log(f"  📊 {len(filtered)} matching show(s)")
 
-    state = load_state()
-    changes, new_shows = update_and_detect(state, filtered, region_slug_r)
+    # Work on a copy so a failed notification leaves state untouched and
+    # the next check retries the alert.
+    new_state = json.loads(json.dumps(state))
+    changes, new_shows = update_and_detect(new_state, filtered, region_slug)
 
     if changes:
         print(f"\n  ⚡ {len(changes)} show(s) newly bookable:")
         for c in changes:
             print(f"     {c}")
         # Push first (fastest), then email. Channels are independent.
-        pushed = send_ntfy(movie_info["name"], new_shows, region_slug_r)
+        pushed = send_ntfy(movie_info["name"], new_shows, region_slug)
         emailed = send_email(
             f"🎟️ BMS: {movie_info['name']} PCX bookable - "
             f"{len(changes)} show(s)",
             changes, filtered, movie_info,
         )
         if not (pushed or emailed):
-            # Don't save state, so the next run retries the alert.
             print("  ❌ No notification channel succeeded.")
-            sys.exit(1)
+            return NOTIFY_FAILED, filtered
     else:
-        print("  ✅ Nothing new.")
+        log("  ✅ Nothing new.")
 
-    save_state(state)
+    state.clear()
+    state.update(new_state)
 
-    print(f"\n  Current matching shows ({len(filtered)}):")
-    for s in filtered:
-        status = "BOOKABLE" if s.is_bookable else "sold out"
-        print(f"    {s.venue_name} — {fmt_date(s.date_code)} {s.time} "
-              f"[{s.screen_attr or s.format_title}] — {status}")
+    if verbose:
+        print(f"\n  Current matching shows ({len(filtered)}):")
+        for s in filtered:
+            status = "BOOKABLE" if s.is_bookable else "sold out"
+            print(f"    {s.venue_name} — {fmt_date(s.date_code)} {s.time} "
+                  f"[{s.screen_attr or s.format_title}] — {status}")
+    return OK, filtered
 
-    print("\n  Done.")
+
+# ──────────────────────────────────────────────────────────────────────
+# SINGLE RUN (GitHub Actions)
+# ──────────────────────────────────────────────────────────────────────
+def main():
+    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] BMS Ticket Watcher")
+    seeds = parse_seeds()
+    state = load_state()
+    status, _ = check_once(state, seeds)
+    if status == OK:
+        save_state(state)
+        print("\n  Done.")
+    elif status == FETCH_FAILED:
+        sys.exit(1)
+    else:
+        # Alert not delivered: state not saved, so the next run retries.
+        sys.exit(1)
 
 
-def _split_urls(value):
-    return [u.strip() for u in value.split(",") if u.strip()]
+# ──────────────────────────────────────────────────────────────────────
+# CONTINUOUS WATCH (always-on PC)
+# ──────────────────────────────────────────────────────────────────────
+def send_status_push(title, message, priority=2, tags=None):
+    """Low-key operational push (heartbeat / watcher problems)."""
+    topic = NTFY_TOPIC.strip()
+    if not topic:
+        return False
+    try:
+        resp = requests.post(
+            NTFY_SERVER.rstrip("/") + "/",
+            json={"topic": topic, "title": title, "message": message,
+                  "priority": priority, "tags": tags or []},
+            timeout=15,
+        )
+        return resp.status_code == 200
+    except requests.RequestException as e:
+        print(f"  ntfy status push failed: {e}")
+        return False
+
+
+def watch():
+    interval = max(15.0, float(os.getenv("BMS_INTERVAL") or 45))
+    heartbeat_s = float(os.getenv("BMS_HEARTBEAT_HOURS") or 6) * 3600
+    warn_after = int(os.getenv("BMS_WARN_AFTER_FAILURES") or 8)
+
+    seeds = parse_seeds()
+    state = load_state()
+    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] BMS watcher started "
+          f"(every ~{interval:.0f}s, heartbeat every "
+          f"{heartbeat_s / 3600:g}h). Ctrl+C to stop.")
+    print(f"  Theatre: {CONFIG['theatre'] or '*'}  "
+          f"Screen: {CONFIG['screen'] or '*'}  Dates: {CONFIG['dates']}")
+    send_status_push(
+        "BMS watcher started",
+        f"Watching {CONFIG['screen'] or 'all'} shows at "
+        f"{CONFIG['theatre'] or 'all theatres'} on {CONFIG['dates']}.",
+        tags=["eyes"])
+
+    failures = 0
+    warned = False
+    last_beat = time.monotonic()
+    checks = 0
+    first = True
+
+    while True:
+        stamp = f"{datetime.now():%H:%M:%S}"
+        try:
+            status, shows = check_once(state, seeds, verbose=first)
+        except Exception as e:  # keep the watcher alive no matter what
+            print(f"[{stamp}] ❌ Unexpected error: {e!r}")
+            status, shows = FETCH_FAILED, []
+
+        if status == OK:
+            save_state(state)
+            checks += 1
+            bookable = sum(1 for s in shows if s.is_bookable)
+            print(f"[{stamp}] ok — {len(shows)} matching, "
+                  f"{bookable} bookable (check #{checks})")
+            if warned:
+                send_status_push("BMS watcher recovered",
+                                 "Checks are working again.", tags=["ok"])
+            failures, warned = 0, False
+        else:
+            failures += 1
+            print(f"[{stamp}] {status} (consecutive failures: {failures})")
+            if failures >= warn_after and not warned:
+                warned = send_status_push(
+                    "BMS watcher is failing",
+                    f"{failures} checks in a row failed. BookMyShow may be "
+                    f"blocking this network, or the internet is down.",
+                    priority=4, tags=["warning"]) or True
+
+        first = False
+
+        if time.monotonic() - last_beat >= heartbeat_s:
+            any_open = any(v.get("bookable")
+                           for v in state["watch"].values())
+            send_status_push(
+                "BMS watcher alive",
+                f"{checks} successful checks so far. "
+                + ("Matching shows are bookable." if any_open
+                   else "No matching show is bookable yet."),
+                priority=1, tags=["heartbeat"])
+            last_beat = time.monotonic()
+
+        # Jitter avoids a fixed pattern; back off while failing.
+        delay = interval * random.uniform(0.8, 1.2)
+        if failures:
+            delay = min(300.0, delay * (2 ** min(failures, 4)))
+        time.sleep(delay)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        if "--watch" in sys.argv or os.getenv("BMS_WATCH") == "1":
+            watch()
+        else:
+            main()
+    except KeyboardInterrupt:
+        print("\n  Stopped.")

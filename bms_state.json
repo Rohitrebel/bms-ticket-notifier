@@ -17,6 +17,18 @@
       "date": "20261220",
       "time": "08:00 AM",
       "venue": "Prasads Multiplex: Hyderabad"
+    },
+    "PRHN|259413|20261219": {
+      "bookable": false,
+      "date": "20261219",
+      "time": "11:30 AM",
+      "venue": "Prasads Multiplex: Hyderabad"
+    },
+    "PRHN|259419|20261220": {
+      "bookable": false,
+      "date": "20261220",
+      "time": "11:30 AM",
+      "venue": "Prasads Multiplex: Hyderabad"
     }
   }
 }
